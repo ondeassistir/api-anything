@@ -429,6 +429,28 @@ function errorInQuery(url: string | undefined): string | undefined {
   return undefined;
 }
 
+/**
+ * The final URL is the op's own request address with its path params filled in: Metacritic's search for a
+ * title named "Login" answers at /search/Login/ with no redirect, which is the page asked for, not a sign-in.
+ */
+function ownRequest(op: Operation, url: string): boolean {
+  try {
+    const t = new URL(op.request.url);
+    const u = new URL(url);
+    if (u.origin !== t.origin) return false;
+    const params = new Set(
+      op.slots.flatMap((s) => s.at.filter((a) => a.startsWith("path:")).map((a) => Number(a.slice(5)))),
+    );
+    if (!params.size) return false;
+    const seg = (p: string) => p.replace(/\/+$/, "").split("/").slice(1);
+    const want = seg(t.pathname);
+    const got = seg(u.pathname);
+    return want.length === got.length && want.every((w, i) => params.has(i) || w === got[i]);
+  } catch {
+    return false;
+  }
+}
+
 /** The final URL is the write's own form page: its trigger's address, a `{param}` there matching any one segment. */
 function onForm(op: Operation, url: string | undefined): boolean {
   if (!url) return false;
@@ -656,7 +678,11 @@ function classifyResponse(
   if (r.url) {
     try {
       const u = new URL(r.url);
-      if (LOGIN_URL.test(u.pathname) && !LOGIN_URL.test(new URL(op.request.url).pathname)) {
+      if (
+        LOGIN_URL.test(u.pathname) &&
+        !LOGIN_URL.test(new URL(op.request.url).pathname) &&
+        !(!r.redirected && ownRequest(op, r.url))
+      ) {
         return is("auth", `redirected to ${u.pathname}`);
       }
     } catch {

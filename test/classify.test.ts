@@ -147,6 +147,27 @@ test("auth: 401, 403 with login markers, require_login, HTML login page, login r
   assert.equal(cls(op(), json(200, { errors: [{ message: "Bad guest token" }], data: null })), "auth");
 });
 
+test("a path param that reads like a sign-in page is the page asked for, not a login redirect", () => {
+  const search = op({
+    request: { method: "GET", url: "https://www.metacritic.com/search/%7Bq%7D/", headers: {} },
+    slots: [{ param: "q", at: ["path:1"] }],
+    trigger: { url: "https://www.metacritic.com/search/{q}/" },
+    params: [{ name: "q" }],
+  });
+  const page = { ...html(200, "<html><body>results</body></html>"), url: "https://www.metacritic.com/search/Login/" };
+  assert.notEqual(cls(search, page), "auth", "a film titled Login, answered at its own search address");
+  assert.equal(
+    cls(search, { ...page, redirected: true, url: "https://www.metacritic.com/login/" }),
+    "auth",
+    "a real redirect to the sign-in page is still auth",
+  );
+  assert.equal(
+    cls(search, { ...page, redirected: true }),
+    "auth",
+    "a redirect that lands on a login path stays auth even when it fits the request's shape",
+  );
+});
+
 test("rate: 429 and rate-limit wording on errors", () => {
   assert.equal(cls(op(), json(429, {})), "rate");
   assert.equal(cls(op(), json(420, { message: "Rate limit exceeded" })), "rate");

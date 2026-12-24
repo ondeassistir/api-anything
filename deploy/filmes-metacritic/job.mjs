@@ -45,28 +45,55 @@ async function search(q) {
   }
 }
 
+// One title's failed search (not a block or rate limit) skips that title instead of stopping the run:
+// a film named "Login" once stopped every run at its first title. MAX_FAILS_IN_A_ROW failures in a row
+// still stop it, since then the site is the problem, not the title.
+const maxFails = Number(process.env.MAX_FAILS_IN_A_ROW ?? 5);
+const blocking = (e) => /: (rate|blocked): /.test(e.message);
+
 let matched = 0;
 let done = 0;
 let failure;
 const unmatched = [];
+const failed = [];
+// titles whose search failed, marked checked only once a later title works (so a broken site marks none)
+let pending = [];
+const markChecked = async (id, hit) => {
+  const patch = await sb(`filmes_shows?id=eq.${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { prefer: "return=minimal" },
+    body: JSON.stringify({
+      metacritic_score: scoreOf(hit),
+      metacritic_url: hit?.url ?? null,
+      metacritic_checked_at: new Date().toISOString(),
+    }),
+  });
+  if (!patch.ok) throw new Error(`supabase ${patch.status}: ${await patch.text()}`);
+};
 try {
   for (const show of shows) {
-    let hit = pickResult(show, await search(show.title));
-    if (!hit && show.original_title && show.original_title !== show.title) {
+    let hit;
+    try {
+      hit = pickResult(show, await search(show.title));
+      if (!hit && show.original_title && show.original_title !== show.title) {
+        await sleep(delay);
+        hit = pickResult(show, await search(show.original_title));
+      }
+    } catch (e) {
+      if (blocking(e)) throw e;
+      console.log(`skipped ${show.id}: ${e.message}`);
+      pending.push({ show, reason: e.message });
+      if (pending.length >= maxFails) throw new Error(`${pending.length} searches failed in a row, last: ${e.message}`);
       await sleep(delay);
-      hit = pickResult(show, await search(show.original_title));
+      continue;
     }
     // checked even with no match, so the next run moves on to other titles
-    const patch = await sb(`filmes_shows?id=eq.${encodeURIComponent(show.id)}`, {
-      method: "PATCH",
-      headers: { prefer: "return=minimal" },
-      body: JSON.stringify({
-        metacritic_score: scoreOf(hit),
-        metacritic_url: hit?.url ?? null,
-        metacritic_checked_at: new Date().toISOString(),
-      }),
-    });
-    if (!patch.ok) throw new Error(`supabase ${patch.status}: ${await patch.text()}`);
+    await markChecked(show.id, hit);
+    for (const p of pending) {
+      await markChecked(p.show.id, undefined);
+      failed.push({ id: p.show.id, show_type: p.show.show_type, title: p.show.title, reason: p.reason });
+    }
+    pending = [];
     done++;
     if (hit) matched++;
     else {
@@ -81,6 +108,14 @@ try {
     if (done % 50 === 0) console.log(`${done}/${shows.length} checked, ${matched} matched`);
     await sleep(delay);
   }
+  // the last titles failed but earlier ones worked this run: the site is fine, so they count as checked too
+  if (done > 0) {
+    for (const p of pending) {
+      await markChecked(p.show.id, undefined);
+      failed.push({ id: p.show.id, show_type: p.show.show_type, title: p.show.title, reason: p.reason });
+    }
+    pending = [];
+  }
 } catch (e) {
   failure = e;
 } finally {
@@ -88,7 +123,7 @@ try {
   console.log(`checked ${done}, matched ${matched}`);
 }
 // the email says what was done even when the run stopped early; a failed email never fails the job
-await sendReport({ checked: done, matched, unmatched, error: failure?.message }).catch((e) =>
+await sendReport({ checked: done, matched, unmatched, failed, error: failure?.message }).catch((e) =>
   console.log(`report not sent: ${e.message}`),
 );
 if (failure) throw failure;
